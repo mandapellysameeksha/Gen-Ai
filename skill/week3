@@ -1,0 +1,307 @@
+
+# EXPERIMENT 3: LOGGING TOKENS, LATENCY AND COST TO MONGODB
+# TIMEOUTS AND RETRIES
+
+!pip -q install google-genai pymongo pandas
+
+import os
+import json
+import time
+import uuid
+import random
+import pandas as pd
+
+from pathlib import Path
+from datetime import datetime, timezone
+from google import genai
+from google.genai import types
+
+# -------------------- SETUP --------------------
+
+from google.colab import userdata, files
+
+try:
+    GEMINI_API_KEY = userdata.get("GEMINI_API_KEY")
+except Exception:
+    GEMINI_API_KEY = None
+
+if not GEMINI_API_KEY:
+    raise ValueError("Add GEMINI_API_KEY in Colab Secrets and enable Notebook access.")
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+MODEL = "gemini-2.5-flash"
+
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+PRICING = {
+    "input": 0.30,
+    "output": 2.50
+}
+
+Path("results").mkdir(exist_ok=True)
+
+# -------------------- LOGGER --------------------
+
+class Logger:
+
+    def __init__(self):
+        self.docs = []
+        self.mongo = None
+
+        try:
+            from pymongo import MongoClient
+
+            uri = userdata.get("MONGODB_URI")
+            if uri:
+                mc = MongoClient(uri, serverSelectionTimeoutMS=3000)
+                mc.admin.command("ping")
+                self.mongo = mc["genai_experiment"]["calls"]
+
+        except Exception as e:
+            print("MongoDB unavailable. Using JSONL:", e)
+
+    def log(self, data):
+        self.docs.append(data)
+
+        with open("results/calls.jsonl", "a") as f:
+            f.write(json.dumps(data) + "\n")
+
+        if self.mongo is not None:
+            try:
+                self.mongo.insert_one(data.copy())
+            except Exception as e:
+                print("MongoDB logging failed:", e)
+
+logger = Logger()
+
+# -------------------- GENERATE FUNCTION --------------------
+
+def generate(prompt, system=None, tags=None, provider=None,
+             max_retries=3, backoff=0.5):
+
+    attempts = 0
+    start = time.perf_counter()
+    result = None
+    error = None
+
+    while attempts <= max_retries:
+        attempts += 1
+
+        try:
+            if provider:
+                result = provider()
+            else:
+                config = types.GenerateContentConfig(
+                    system_instruction=system,
+                    max_output_tokens=1024,
+                    http_options=types.HttpOptions(timeout=30000)
+                )
+
+                result = client.models.generate_content(
+                    model=MODEL,
+                    contents=prompt,
+                    config=config
+                )
+
+            break
+
+        except Exception as e:
+            error = str(e)
+
+            status = getattr(e, "code", None)
+            if status is None:
+                status = getattr(e, "status_code", None)
+
+            try:
+                status = int(status) if status else None
+            except (TypeError, ValueError):
+                status = None
+
+            retryable = (
+                status in RETRYABLE_STATUS
+                or "timeout" in type(e).__name__.lower()
+                or "connect" in type(e).__name__.lower()
+            )
+
+            if not retryable or attempts > max_retries:
+                break
+
+            time.sleep(
+                backoff * (2 ** (attempts - 1))
+                + random.uniform(0, 0.5)
+            )
+
+    latency = (time.perf_counter() - start) * 1000
+
+    if result is not None:
+        if isinstance(result, str):
+            response_text = result
+            input_tokens = len(prompt.split())
+            output_tokens = len(response_text.split())
+            thinking_tokens = 0
+        else:
+            usage = getattr(result, "usage_metadata", None)
+            response_text = getattr(result, "text", "") or ""
+            input_tokens = getattr(usage, "prompt_token_count", 0) or 0
+            output_tokens = getattr(usage, "candidates_token_count", 0) or 0
+            thinking_tokens = getattr(usage, "thoughts_token_count", 0) or 0
+
+        text = response_text
+
+        cost = (
+            input_tokens * PRICING["input"]
+            + (output_tokens + thinking_tokens) * PRICING["output"]
+        ) / 1000000
+
+        ok = True
+
+    else:
+        input_tokens = 0
+        output_tokens = 0
+        thinking_tokens = 0
+        text = ""
+        cost = 0
+        ok = False
+
+    data = {
+        "request_id": str(uuid.uuid4()),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "provider": "gemini" if provider is None else "fake",
+        "model": MODEL if provider is None else "fake-model",
+        "prompt": prompt,
+        "system": system,
+        "text": text,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "thinking_tokens": thinking_tokens,
+        "total_tokens": input_tokens + output_tokens + thinking_tokens,
+        "latency_ms": round(latency, 1),
+        "cost_usd": cost,
+        "attempts": attempts,
+        "ok": ok,
+        "error": error,
+        "tags": tags or {}
+    }
+
+    logger.log(data)
+    return data
+
+# -------------------- STEP 1: FIVE GEMINI CALLS --------------------
+
+print("\nSTEP 1: FIVE GEMINI CALLS\n")
+
+prompts = [
+    "What is a token?",
+    "What is a context window?",
+    "Why can an LLM hallucinate?",
+    "What is a rate limit?",
+    "Give one reason to log every LLM call."
+]
+
+for p in prompts:
+
+    r = generate(
+        p,
+        system="Answer in one sentence.",
+        tags={"experiment": "exp03"}
+    )
+
+    print(
+        f"{r['latency_ms']:7.0f} ms "
+        f"in={r['input_tokens']} "
+        f"out={r['output_tokens']} "
+        f"think={r['thinking_tokens']} "
+        f"${r['cost_usd']:.6f} "
+        f"attempts={r['attempts']} "
+        f"ok={r['ok']}"
+    )
+
+    print(r["text"])
+
+# -------------------- STEP 2: HTTP 503 RETRY DEMO --------------------
+
+print("\nSTEP 2: HTTP 503 RETRY DEMO\n")
+
+class FlakyProvider:
+
+    def __init__(self, fail_times, status):
+        self.fail_times = fail_times
+        self.status = status
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+
+        if self.calls <= self.fail_times:
+            e = Exception(f"Simulated HTTP {self.status}")
+            e.code = self.status
+            raise e
+
+        return "Retry successful"
+
+flaky = FlakyProvider(2, 503)
+
+rb = generate(
+    "retry test",
+    tags={"experiment": "exp03", "case": "retry_503"},
+    provider=flaky
+)
+
+print("Success:", rb["ok"])
+print("Attempts:", rb["attempts"])
+print("Latency:", rb["latency_ms"], "ms")
+
+# -------------------- STEP 3: HTTP 400 FAIL FAST --------------------
+
+print("\nSTEP 3: HTTP 400 FAIL-FAST DEMO\n")
+
+bad = FlakyProvider(5, 400)
+
+rc = generate(
+    "bad request test",
+    tags={"experiment": "exp03", "case": "error_400"},
+    provider=bad
+)
+
+print("Success:", rc["ok"])
+print("Attempts:", rc["attempts"])
+print("Error:", rc["error"])
+
+# -------------------- STEP 4: DISPLAY CALL LOGS --------------------
+
+print("\nSTEP 4: CALL LOG TABLE\n")
+
+docs = [
+    d for d in logger.docs
+    if d["tags"].get("experiment") == "exp03"
+]
+
+df = pd.DataFrame(docs)
+
+display(df[[
+    "timestamp",
+    "provider",
+    "model",
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "latency_ms",
+    "cost_usd",
+    "attempts",
+    "ok"
+]])
+
+with open("results/exp03_sample_call_log.json", "w") as f:
+    json.dump(docs[-3:], f, indent=2, ensure_ascii=False)
+
+print("\nLogger:", "mongodb" if logger.mongo is not None else "jsonl")
+print("Total documents:", len(docs))
+
+# -------------------- STEP 5: DOWNLOAD RESULTS --------------------
+
+print("\nEXPERIMENT COMPLETED!")
+
+!zip -qr results.zip results
+
+files.download("results.zip")
